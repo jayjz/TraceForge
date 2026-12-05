@@ -9,11 +9,16 @@ import ast
 import hashlib
 import json
 import math
+import os
+import stat
 import uuid
 from pathlib import Path
 
 CONTRACT = "cipherloop-production-v2"
 RESULT_VERSION = "traceforge-cipherloop-production-v1"
+MAX_METADATA_BYTES = 1024 * 1024
+MAX_LEDGER_BYTES = 32 * 1024 * 1024
+MAX_EVENTS = 10_000
 
 
 class ProductionArtifactError(ValueError):
@@ -261,16 +266,38 @@ def _compression(payload, raw):
     return unavailable
 
 
+def _read_artifact(path, limit, label):
+    # Check type before open, use no-follow/nonblocking where supported, then
+    # check the actual descriptor. An earlier stat is not a read-size bound.
+    before = path.lstat()
+    _require(not stat.S_ISLNK(before.st_mode), "symlinked artifact")
+    _require(stat.S_ISREG(before.st_mode), f"{label} must be a regular file")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        _require(stat.S_ISREG(opened.st_mode) and os.path.samestat(before, opened),
+                 f"{label} changed while opening")
+        _require(opened.st_size <= limit, f"{label} exceeds {limit} bytes", "limit_exceeded")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+        _require(len(data) <= limit, f"{label} exceeds {limit} bytes", "limit_exceeded")
+        return data
+    finally:
+        os.close(fd)
+
+
 def _load(folder, run_id):
     _require(str(uuid.UUID(run_id)) == run_id, "invalid run UUID")
     folder = Path(folder)
     _require(not folder.is_symlink(), "symlinked run directory")
     ledger_path = folder / f"trajectory_{run_id}.jsonl"
     metadata_path = folder / f"metadata_{run_id}.json"
-    _require(not ledger_path.is_symlink() and not metadata_path.is_symlink(),
-             "symlinked artifact")
-    _require(metadata_path.exists(), "missing final commitment", "incomplete")
-    metadata_bytes = metadata_path.read_bytes()
+    try:
+        metadata_bytes = _read_artifact(metadata_path, MAX_METADATA_BYTES, "metadata")
+    except FileNotFoundError as exc:
+        raise ProductionArtifactError("incomplete", "missing final commitment") from exc
     metadata = _parse(metadata_bytes)
     _require(metadata.get("contract_version") == CONTRACT, "unsupported contract", "unsupported")
     _object(metadata, "contract_version run_id target_directory final_plan total_retries "
@@ -278,12 +305,15 @@ def _load(folder, run_id):
             "total_compressed_char_count compression_ratio start_ref finish_ref "
             "execution_status ledger_sha256 event_count evidence_status report_ref "
             "final_finding_refs final_compression_refs")
-    ledger = ledger_path.read_bytes()
+    declared_count = _integer(metadata["event_count"], 2)
+    _require(declared_count <= MAX_EVENTS, f"event count exceeds {MAX_EVENTS}", "limit_exceeded")
+    ledger = _read_artifact(ledger_path, MAX_LEDGER_BYTES, "ledger")
     _require(ledger.endswith(b"\n"), "torn ledger", "corrupt")
+    actual_count = ledger.count(b"\n")
+    _require(actual_count <= MAX_EVENTS, f"event count exceeds {MAX_EVENTS}", "limit_exceeded")
     _require(_sha(ledger) == metadata["ledger_sha256"], "ledger hash mismatch", "corrupt")
     rows = [_parse(line) for line in ledger.split(b"\n")[:-1]]
-    _integer(metadata["event_count"], 2)
-    _require(metadata["event_count"] == len(rows), "event count mismatch")
+    _require(declared_count == actual_count, "event count mismatch")
     for index, row in enumerate(rows, 1):
         _object(row, "contract_version run_id seq timestamp step_type payload")
         _require(row["contract_version"] == CONTRACT, "mixed/unsupported version", "unsupported")
