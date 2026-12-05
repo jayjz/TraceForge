@@ -7,12 +7,14 @@ cross-repository command; these tests require no CipherLoop installation or targ
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from traceforge.adapters import cipherloop_production as production
 from traceforge.adapters.cipherloop_production import (
     CONTRACT,
     ProductionArtifactError,
@@ -109,6 +111,74 @@ def test_fixture_writes_lf_bytes_matching_its_hash(tmp_path):
     assert b"\r\n" not in ledger
     assert hashlib.sha256(ledger).hexdigest() == metadata["ledger_sha256"]
     assert ingest_run(tmp_path, RUN_ID)["status"] == "PASS"
+
+
+def test_ingest_accepts_exact_limits(tmp_path, monkeypatch):
+    rows, metadata = _fixture()
+    _write(tmp_path, rows, metadata)
+    metadata_file = tmp_path / f"metadata_{RUN_ID}.json"
+    ledger_file = tmp_path / f"trajectory_{RUN_ID}.jsonl"
+    monkeypatch.setattr(production, "MAX_METADATA_BYTES", metadata_file.stat().st_size)
+    monkeypatch.setattr(production, "MAX_LEDGER_BYTES", ledger_file.stat().st_size)
+    monkeypatch.setattr(production, "MAX_EVENTS", len(rows))
+    assert ingest_run(tmp_path, RUN_ID)["status"] == "PASS"
+
+
+@pytest.mark.parametrize(("prefix", "suffix", "constant", "label"), [
+    ("metadata", ".json", "MAX_METADATA_BYTES", "metadata"),
+    ("trajectory", ".jsonl", "MAX_LEDGER_BYTES", "ledger"),
+])
+def test_oversized_file_is_rejected(tmp_path, monkeypatch, prefix, suffix, constant, label):
+    rows, metadata = _fixture()
+    _write(tmp_path, rows, metadata)
+    path = tmp_path / f"{prefix}_{RUN_ID}{suffix}"
+    monkeypatch.setattr(production, constant, path.stat().st_size - 1)
+    with pytest.raises(ProductionArtifactError, match=f"{label} exceeds") as error:
+        ingest_run(tmp_path, RUN_ID)
+    assert error.value.code == "limit_exceeded"
+
+
+def test_oversized_declared_count_rejected_before_opening_ledger(tmp_path, monkeypatch):
+    rows, metadata = _fixture()
+    _write(tmp_path, rows, metadata)
+    (tmp_path / f"trajectory_{RUN_ID}.jsonl").unlink()
+    monkeypatch.setattr(production, "MAX_EVENTS", len(rows) - 1)
+    with pytest.raises(ProductionArtifactError, match="event count exceeds") as error:
+        ingest_run(tmp_path, RUN_ID)
+    assert error.value.code == "limit_exceeded"
+
+
+def test_oversized_actual_count_rejected_before_row_parsing(tmp_path, monkeypatch):
+    rows, metadata = _fixture()
+    _write(tmp_path, rows, metadata)
+    ledger = b"not valid JSON\n" * (len(rows) + 1)
+    (tmp_path / f"trajectory_{RUN_ID}.jsonl").write_bytes(ledger)
+    metadata["ledger_sha256"] = hashlib.sha256(ledger).hexdigest()
+    (tmp_path / f"metadata_{RUN_ID}.json").write_text(json.dumps(metadata), encoding="utf-8")
+    monkeypatch.setattr(production, "MAX_EVENTS", len(rows))
+    with pytest.raises(ProductionArtifactError, match="event count exceeds") as error:
+        ingest_run(tmp_path, RUN_ID)
+    assert error.value.code == "limit_exceeded"
+
+
+def test_read_bound_still_applies_if_file_grows_after_fstat(tmp_path, monkeypatch):
+    rows, metadata = _fixture()
+    _write(tmp_path, rows, metadata)
+    path = tmp_path / f"metadata_{RUN_ID}.json"
+    monkeypatch.setattr(production, "MAX_METADATA_BYTES", path.stat().st_size)
+    real_fstat = os.fstat
+
+    def fstat_and_grow(fd):
+        initial = real_fstat(fd)
+        with path.open("ab") as out:
+            out.write(b" ")
+        return initial
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(production.os, "fstat", fstat_and_grow)
+        with pytest.raises(ProductionArtifactError, match="metadata exceeds") as error:
+            ingest_run(tmp_path, RUN_ID)
+    assert error.value.code == "limit_exceeded"
 
 
 def _replace_scanner_raw(rows, metadata, raw, *, total_findings=0):

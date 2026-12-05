@@ -32,6 +32,11 @@ scanner output is unavailable evidence, never a clean zero finding. Structured d
 retain the relevant event reference/error. Missing commitments raise
 `ProductionArtifactError(code="incomplete")`; incompatible formats use `unsupported`;
 malformed bytes use `corrupt`; invalid relationships use `inconsistent`.
+Ingestion rejects metadata above 1 MiB, ledgers above 32 MiB, or more than 10,000
+events (declared or actual) with `limit_exceeded`. Byte limits allow exactly the
+maximum and are enforced again while reading, even if a file grows after its size
+check. Event limits are checked before parsing ledger rows. Only regular artifact
+files in a quiescent copied run directory are supported.
 No rejected/corrupt capture produces a normal successful result.
 
 Strict JSON applies to the artifact objects. Embedded raw scanner output remains
